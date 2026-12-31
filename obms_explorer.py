@@ -73,6 +73,12 @@ Phase 1 polish (Oct 2026): sidebar Entity / Period / Status now stick
   come back empty; "All" status never filters; sidebar shows when data was
   actually pulled.
 
+Monthly reporters (Dec 2026): picking a quarter now includes entities that
+  file monthly, using their latest month for YTD / Encumbrance / FTE and the
+  sum of months for Period Amount (select_period). Before, they dropped out
+  of every quarterly total. Trends follows the same rule. A note under the
+  title names the months used and who is behind.
+
 Phase 2 (Oct 2026): bookmarkable views. The URL query string now carries
   the sidebar (fy, e, p, s), the tab, and the full Report Builder setup
   (d, m, at, tot, raw, f_<dim>), read once when a session starts and
@@ -785,6 +791,87 @@ def apply_status_filter(act_df: pd.DataFrame, choice: str) -> pd.DataFrame:
     return act_df[(_norm_status(act_df["Status"]) == choice.strip().casefold()).fillna(False)]
 
 
+# ── Quarterly vs. monthly reports ───────────────────────────────────────────
+# Each OBMS report is a snapshot. Most entities file one per quarter (Q01-Q04);
+# a few file monthly (M01-M12, fiscal month: M01 = July). Two kinds of column:
+#   Activity (Period Amount)        → months ADD UP to the quarter
+#   Snapshot (YTD, Encumbrance, FTE) → already as-of the report date, so only
+#                                      the LATEST report in the quarter counts
+# Same rule as the "Use Report" column in the Power BI model.
+SNAPSHOT_COLS = ["Actuals YTDAmount", "Actuals Encumbrance", "Actuals FTE"]
+
+
+def period_end_month(label) -> int | None:
+    """Fiscal month a report runs through: Q01 → 3, M02 → 2. None for F
+    periods (FY10-11 ARRA filings that sit outside the quarters)."""
+    kind, num = str(label)[:1], str(label)[1:]
+    if not num.isdigit() or kind not in ("Q", "M"):
+        return None
+    return int(num) * 3 if kind == "Q" else int(num)
+
+
+def months_in_quarter(period: str) -> list[str]:
+    """Q01 → ['M01', 'M02', 'M03']. Empty for anything that isn't a quarter."""
+    if not str(period).startswith("Q"):
+        return []
+    end = period_end_month(period)
+    return [f"M{m:02d}" for m in range(end - 2, end + 1)] if end else []
+
+
+def order_periods(labels) -> list[str]:
+    """Months and other labels first, quarters last, so the newest quarter
+    is always the final item (the sidebar's default)."""
+    return sorted((str(x) for x in labels), key=lambda x: (x.startswith("Q"), x))
+
+
+def select_period(act_df: pd.DataFrame, period: str | None) -> pd.DataFrame:
+    """
+    Rows to use for a chosen period.
+
+    A month (M02) returns exactly what was filed. A quarter (Q01) returns the
+    quarterly reports PLUS, for entities that filed no quarterly report, that
+    quarter's monthly ones. All of their months are kept so Period Amount adds
+    up, but YTD / Encumbrance / FTE are zeroed on every month except the
+    latest. That way every plain .sum() downstream is already right and no
+    tab needs its own special case.
+    """
+    if not period or len(act_df) == 0:
+        return act_df
+    exact = act_df[act_df["Reporting Period"] == period]
+    months = months_in_quarter(period)
+    if not months:
+        return exact
+    monthly = act_df[act_df["Reporting Period"].isin(months)
+                     & ~act_df["Budget Entity"].isin(exact["Budget Entity"].unique())]
+    if len(monthly) == 0:
+        return exact                      # all-quarterly year: nothing changes
+
+    monthly = monthly.copy()              # act_df is shared and read-only
+    entity = monthly["Budget Entity"].astype(str)
+    label = monthly["Reporting Period"].astype(str)
+    # transform("max") writes each entity's latest month onto all its rows.
+    is_latest = label == label.groupby(entity).transform("max")
+    cols = [c for c in SNAPSHOT_COLS if c in monthly.columns]
+    monthly.loc[~is_latest, cols] = 0.0
+    if "Status" in monthly.columns:
+        # Status describes the report being used, so the earlier months follow
+        # it. Otherwise "Approved" could keep M01 and drop M02's YTD.
+        used = (monthly.loc[is_latest].assign(_e=entity[is_latest])
+                .drop_duplicates("_e").set_index("_e")["Status"].astype(object))
+        monthly["Status"] = pd.Series(entity.map(used), index=monthly.index).astype(
+            act_df["Status"].dtype)
+    return pd.concat([exact, monthly])
+
+
+def monthly_reports_used(act_df: pd.DataFrame, period: str | None) -> dict[str, str]:
+    """{entity: latest month used} for monthly reporters inside a quarter."""
+    if len(act_df) == 0 or not months_in_quarter(period or ""):
+        return {}
+    m = act_df[act_df["Reporting Period"].isin(months_in_quarter(period))]
+    return (m["Reporting Period"].astype(str)
+            .groupby(m["Budget Entity"].astype(str)).max().to_dict())
+
+
 def actuals_funnel(act_raw: pd.DataFrame, entity: str | None, period: str | None,
                    status: str, acct_type: str | None) -> list[tuple[str, int]]:
     """Row count after each scoping step, in the same order main() applies
@@ -797,7 +884,7 @@ def actuals_funnel(act_raw: pd.DataFrame, entity: str | None, period: str | None
         a = a[a["Budget Entity"] == entity]
         steps.append(("+ entity", len(a)))
     if period and len(a) > 0:
-        a = a[a["Reporting Period"] == period]
+        a = select_period(a, period)
         steps.append((f"+ period {period}", len(a)))
     if status != STATUS_ALL:
         a = apply_status_filter(a, status)
@@ -1050,14 +1137,36 @@ def load_trend_data(fy_keys: list[int]) -> dict:
 
 
 def filter_trend_period(df: pd.DataFrame, period_mode: str) -> pd.DataFrame:
-    """Keep one actuals period per FY: a fixed period (e.g. 'Q04') or each
-    year's latest available ('Latest per year')."""
+    """
+    Keep one report per entity per FY: a fixed period (e.g. 'Q04') or each
+    year's latest available ('Latest per year'). For a quarter, monthly
+    reporters contribute their latest month in it. The summaries hold only
+    snapshot measures (YTD, Encumbrance, FTE), so earlier months are dropped
+    rather than zeroed.
+    """
     if len(df) == 0 or "Reporting Period" not in df.columns:
         return df
+    label = df["Reporting Period"].astype(str)
+    end = pd.to_numeric(label.map(period_end_month), errors="coerce")
+
     if period_mode == "Latest per year":
-        latest = df.groupby("FY")["Reporting Period"].transform("max")
-        return df[df["Reporting Period"] == latest]
-    return df[df["Reporting Period"] == period_mode]
+        # Statewide, a year's latest quarter is the latest one with quarterly
+        # filings. Otherwise five early M04s would stand in for the state.
+        # A single entity just uses its own newest report.
+        base = end if df["Budget Entity"].nunique() == 1 else end.where(label.str.startswith("Q"))
+        newest = base.groupby(df["FY"]).transform("max")
+        newest = newest.fillna(end.groupby(df["FY"]).transform("max"))
+        q_end = np.ceil(newest / 3) * 3
+    elif str(period_mode).startswith("Q"):
+        q_end = pd.Series(float(period_end_month(period_mode)), index=df.index)
+    else:
+        return df[label == period_mode]
+
+    in_q = df[(end > q_end - 3) & (end <= q_end)]
+    # Rank by month; a quarterly report always wins.
+    rank = end[in_q.index].where(~label[in_q.index].str.startswith("Q"), 99)
+    best = rank.groupby([in_q["FY"], in_q["Budget Entity"].astype(str)]).transform("max")
+    return in_q[rank == best]
 
 
 def build_trend_totals(act_totals: pd.DataFrame, bud_totals: pd.DataFrame,
@@ -1705,7 +1814,7 @@ def main():
 
     with st.sidebar:
         # Period selector
-        available_periods = sorted(
+        available_periods = order_periods(
             act_raw["Reporting Period"].dropna().unique()
         ) if len(act_raw) > 0 else []
 
@@ -1716,7 +1825,9 @@ def main():
             options=available_periods,
             key="sb_period",
             default=available_periods[-1] if available_periods else None,
-            help="YTD amounts are cumulative through this quarter."
+            help="Q01-Q04 cover everyone: monthly reporters count through their "
+                 "latest month in the quarter. Pick M01-M12 to see one month "
+                 "exactly as filed."
         )
 
         # Actuals status (entity-level submission state for the quarter).
@@ -1769,8 +1880,8 @@ def main():
         bud_global = bud_raw
 
     # Apply period filter to actuals
-    if selected_period and len(act_global) > 0:
-        act_global = act_global[act_global["Reporting Period"] == selected_period]
+    # (a quarter also brings in monthly reporters: see select_period)
+    act_global = select_period(act_global, selected_period)
 
     # Apply status filter to actuals (budget has no status — it's a snapshot).
     # "All" is a no-op inside apply_status_filter, so nulls/odd labels survive.
@@ -1859,6 +1970,19 @@ def main():
     <div class="ped-context">{entity_label} · {fy_label} · {period_label}</div>
     <div class="ped-rule"><span class="g"></span><span class="t"></span></div>
     """, unsafe_allow_html=True)
+
+    # Say which months stand in for the quarter, so a district that is behind
+    # doesn't pass for a full quarter.
+    months_used = monthly_reports_used(act_global, selected_period)
+    if months_used:
+        full = months_in_quarter(selected_period)[-1]
+        behind = {e: m for e, m in months_used.items() if m != full}
+        note = (f"{selected_period} includes {len(months_used)} monthly reporter(s): "
+                + ", ".join(f"{e} ({m})" for e, m in sorted(months_used.items())) + ".")
+        if behind:
+            st.warning(note + f" Not yet through {full}: " + ", ".join(sorted(behind)) + ".")
+        else:
+            st.caption(note)
 
 
     # ── Tabs ─────────────────────────────────────────────────────────────────────
@@ -2021,6 +2145,8 @@ def main():
         if selected_period and selected_period.startswith("Q"):
             quarter_num = int(selected_period[1:])
             expected_pct = quarter_num * 25
+        elif selected_period and selected_period.startswith("M"):
+            expected_pct = period_end_month(selected_period) / 12 * 100
         else:
             expected_pct = 50
 
@@ -2953,8 +3079,13 @@ def main():
                 if len(at_all) == 0 and len(bt_all) == 0:
                     st.warning(f"No data found for {entity_label} in this year range.")
                 else:
-                    periods_available = (sorted(at_all["Reporting Period"].dropna().unique())
-                                         if len(at_all) > 0 else [])
+                    # Offer every quarter that has reports, including ones an
+                    # entity covered with monthly filings.
+                    filed = (set(at_all["Reporting Period"].dropna().astype(str))
+                             if len(at_all) > 0 else set())
+                    filed |= {f"Q{(period_end_month(x) + 2) // 3:02d}"
+                              for x in filed if period_end_month(x)}
+                    periods_available = sorted(filed, key=lambda x: (not x.startswith("Q"), x))
                     period_options = periods_available + ["Latest per year"]
                     default_idx = (periods_available.index("Q04")
                                    if "Q04" in periods_available

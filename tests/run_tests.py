@@ -226,4 +226,49 @@ check(ns["fmt_currency"](-44_600_000_000, compact=True) == "-$44.6B", "compact n
 check(ns["fmt_currency"](-1234.4) == "-$1,234", "plain negative is -$1,234")
 check(ns["fmt_currency"](1234.4) == "$1,234", "positive unchanged")
 
+
+# ══ Monthly reporters ════════════════════════════════════════════════════════
+print("\n── Monthly reporters ──")
+MONTHLY = "Monthly Municipal Schools"
+MEAS = "Period Actuals,YTD Actuals,Encumbrance,Actuals FTE"
+
+def podhoc(**url):
+    a = fresh(fy="2027", tab="PODhoc", d="Budget Entity", m=MEAS, **url)
+    check(not a.exception, f"PODhoc clean {url} {[str(e.value)[:120] for e in a.exception]}")
+    return a, table_with(a, "YTD Actuals").set_index("Budget Entity")
+
+# 19. A quarter uses the latest month's snapshot and adds up the months' activity
+at, t = podhoc()
+check(sb(at, "sb_period").value == "Q04", "months in the list don't change the default quarter")
+row = t.loc[MONTHLY]
+check(row["YTD Actuals"] == 800, "Q04 YTD is M11's 800, not 700 + 800")
+check(row["Encumbrance"] == 40, "Q04 encumbrance is M11's 40, not 60 + 40")
+check(row["Actuals FTE"] == 1, "Q04 FTE isn't doubled")
+check(row["Period Actuals"] == 200, "Q04 period amount adds both months")
+check(t.loc["Tularosa Municipal Schools", "YTD Actuals"] == 1500, "quarterly filer unchanged")
+check(any(MONTHLY in w.value and "M12" in w.value for w in at.warning), "note says who is behind")
+
+# 20. A month shows exactly what was filed
+at, t = podhoc(p="M10")
+check(t.loc[MONTHLY, "YTD Actuals"] == 700, "M10 shows M10's own YTD")
+
+# 21. Status follows the report in use (M11 = Submitted, though M10 = Approved)
+at, t = podhoc(s="Submitted")
+check(t.loc[MONTHLY, "YTD Actuals"] == 800 and t.loc[MONTHLY, "Period Actuals"] == 200, "Submitted keeps the whole quarter")
+at, t = podhoc(s="Approved")
+check(MONTHLY not in t.index or pd.isna(t.loc[MONTHLY, "YTD Actuals"]), "Approved leaves it out, no half-filled row")
+
+# 22. No longer listed as missing; every tab still renders
+at = fresh(fy="2027", e=MONTHLY, tab="Exceptions")
+check(at.metric[3].value == "0", "monthly filer isn't on the missing-actuals list")
+for tab in ["Overview", "Budget Authority", "Actuals", "Salary & Benefits", "Trends"]:
+    at.radio(key="active_tab").set_value(tab).run()
+    check(not at.exception, f"{tab} renders for a monthly filer {[str(e.value)[:120] for e in at.exception]}")
+
+# 23. Trends: Q04 and 'Latest per year' both use M11
+for mode in ["Q04", "Latest per year"]:
+    at.radio(key="tr_period").set_value(mode).run()
+    tr = table_with(at, "Exp YoY %").set_index("Fiscal Year")
+    check(tr["Expenditure YTD"].iloc[-1] == 800, f"Trends {mode}: FY27 uses M11")
+
 print("\nAll checks passed.")

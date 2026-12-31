@@ -21,6 +21,8 @@ def entities(fy):
     ents = ["Tularosa Municipal Schools", "Socorro Consolidated Schools"]
     if fy == "2526":
         ents.append("New Charter Academy")   # exists only in FY26
+    if fy == "2627":
+        ents.append("Monthly Municipal Schools")   # files M10 + M11, no Q04
     return ents
 
 def frame(key):
@@ -37,6 +39,17 @@ def frame(key):
                 periods = ["Q03", "Q04"]
                 if e == "Socorro Consolidated Schools":
                     periods = ["Q03"]           # never submitted Q04
+                if e == "Monthly Municipal Schools":
+                    # Each month: 100 of activity. YTD climbs, encumbrance falls.
+                    for i, p in enumerate(["M10", "M11"]):
+                        rows.append({**base, "Location Type": "District",
+                                     "Reporting Period": p,
+                                     "Status": "Approved" if p == "M10" else "Submitted",
+                                     "Actuals Period Amount": 100.0,
+                                     "Actuals YTDAmount": 700.0 + 100.0 * i,
+                                     "Actuals Encumbrance": 60.0 - 20.0 * i,
+                                     "Actuals FTE": 1.0})
+                    continue
                 for p in periods:
                     rows.append({**base, "Location Type": "District",
                                  "Reporting Period": p,
