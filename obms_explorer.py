@@ -218,11 +218,12 @@ button[data-baseweb="tab"] {
 """, unsafe_allow_html=True)
 
 DISCLAIMER = (
-    "This tool was built by Lorenzo Dominguez, pulling from official NMPED "
-    "data sources — it isn't an official department publication itself, and "
-    "hasn't been exhaustively tested. If something looks off, verify against "
-    "source records and let me know: "
-    "[lorenzo.dominguez@ped.nm.gov](mailto:lorenzo.dominguez@ped.nm.gov)."
+    "**About this data.** Figures come from OBMS as districts and charters "
+    "reported them. They can contain reporting errors, and reports marked "
+    "Submitted are still under review and can change. This is a working tool "
+    "built by Lorenzo Dominguez, not an official NMPED publication. Check "
+    "OBMS before relying on a number. See something off? "
+    "[lorenzo.dominguez@ped.nm.gov](mailto:lorenzo.dominguez@ped.nm.gov)"
 )
 
 # ── Plotly Theme (NMPED brand – light mode) ─────────────────────────────────
@@ -1971,6 +1972,15 @@ def main():
     <div class="ped-rule"><span class="g"></span><span class="t"></span></div>
     """, unsafe_allow_html=True)
 
+    # Flag unapproved figures up top, where people will actually see it.
+    if len(act_global) > 0 and "Status" in act_global.columns:
+        not_final = (_norm_status(act_global["Status"]) != "approved").fillna(True)
+        n_prelim = act_global.loc[not_final, "Budget Entity"].nunique()
+        n_all = act_global["Budget Entity"].nunique()
+        if n_prelim:
+            st.caption(f"**Preliminary:** {n_prelim} of {n_all} reports shown "
+                       "are not yet approved and can change.")
+
     # Say which months stand in for the quarter, so a district that is behind
     # doesn't pass for a full quarter.
     months_used = monthly_reports_used(act_global, selected_period)
@@ -3523,6 +3533,5 @@ def main():
 
     st.markdown("---")
     st.info(DISCLAIMER)
-    st.caption("New Mexico Public Education Department · School Budget Bureau")
 
 main()
